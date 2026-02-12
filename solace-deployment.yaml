@@ -1,0 +1,158 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: solace-service
+  namespace: microservices-demo
+  labels:
+    app: solace
+spec:
+  type: ClusterIP
+  ports:
+  - port: 55555
+    targetPort: 55555
+    protocol: TCP
+    name: smf
+  - port: 8080
+    targetPort: 8080
+    protocol: TCP
+    name: semp
+  - port: 1883
+    targetPort: 1883
+    protocol: TCP
+    name: mqtt
+  - port: 9000
+    targetPort: 9000
+    protocol: TCP
+    name: rest
+  selector:
+    app: solace
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: solace
+  namespace: microservices-demo
+spec:
+  serviceName: solace-service
+  replicas: 1
+  selector:
+    matchLabels:
+      app: solace
+  template:
+    metadata:
+      labels:
+        app: solace
+    spec:
+      containers:
+      - name: solace
+        image: solace/solace-pubsub-standard:latest
+        ports:
+        - containerPort: 55555
+          name: smf
+        - containerPort: 8080
+          name: semp
+        - containerPort: 1883
+          name: mqtt
+        - containerPort: 9000
+          name: rest
+        env:
+        - name: username_admin_globalaccesslevel
+          value: "admin"
+        - name: username_admin_password
+          valueFrom:
+            secretKeyRef:
+              name: solace-credentials
+              key: password
+        - name: system_scaling_maxconnectioncount
+          value: "100"
+        volumeMounts:
+        - name: solace-data
+          mountPath: /usr/sw/jail
+          subPath: jail
+        - name: solace-data
+          mountPath: /usr/sw/var
+          subPath: var
+        - name: solace-data
+          mountPath: /usr/sw/internalSpool
+          subPath: internalSpool
+        - name: solace-data
+          mountPath: /usr/sw/adb
+          subPath: adb
+        resources:
+          requests:
+            memory: "2Gi"
+            cpu: "500m"
+          limits:
+            memory: "4Gi"
+            cpu: "1000m"
+        livenessProbe:
+          tcpSocket:
+            port: 55555
+          initialDelaySeconds: 300
+          periodSeconds: 30
+        readinessProbe:
+          tcpSocket:
+            port: 55555
+          initialDelaySeconds: 60
+          periodSeconds: 10
+        securityContext:
+          privileged: false
+  volumeClaimTemplates:
+  - metadata:
+      name: solace-data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      resources:
+        requests:
+          storage: 10Gi
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: solace-credentials
+  namespace: microservices-demo
+type: Opaque
+stringData:
+  username: admin
+  password: admin123
+---
+# ConfigMap for Solace CLI commands (optional)
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: solace-config
+  namespace: microservices-demo
+data:
+  solace-setup.sh: |
+    #!/bin/bash
+    # Wait for Solace to be ready
+    sleep 60
+    
+    # Create message VPN
+    /usr/sw/loads/currentload/bin/cli -A << EOF
+    enable
+    configure
+    create message-vpn default
+    message-vpn default
+      authentication
+        auth-type internal
+      exit
+      authorization
+        auth-type internal
+      exit
+      no shutdown
+      exit
+    exit
+    EOF
+    
+    # Create client username
+    /usr/sw/loads/currentload/bin/cli -A << EOF
+    enable
+    configure
+    create client-username default message-vpn default
+    client-username default message-vpn default
+      password admin
+      no shutdown
+      exit
+    exit
+    EOF

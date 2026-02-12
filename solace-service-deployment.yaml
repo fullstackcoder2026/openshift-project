@@ -1,0 +1,213 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: solace-service
+  namespace: microservices-demo
+  labels:
+    app: solace-service
+    version: v1
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: solace-service
+  template:
+    metadata:
+      labels:
+        app: solace-service
+        version: v1
+      annotations:
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8082"
+        prometheus.io/path: "/actuator/prometheus"
+    spec:
+      serviceAccountName: solace-service-sa
+      containers:
+      - name: solace-service
+        image: your-registry/solace-service:1.0
+        imagePullPolicy: Always
+        ports:
+        - containerPort: 8082
+          name: https
+          protocol: TCP
+        env:
+        - name: SPRING_PROFILES_ACTIVE
+          value: "kubernetes"
+        - name: SERVER_PORT
+          value: "8082"
+        - name: KEYSTORE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: ssl-passwords
+              key: keystore-password
+        - name: TRUSTSTORE_PASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: ssl-passwords
+              key: truststore-password
+        - name: VAULT_ADDR
+          value: "http://vault:8200"
+        - name: SPRING_CLOUD_VAULT_KUBERNETES_ROLE
+          value: "solace-service"
+        - name: SPRING_CLOUD_VAULT_KUBERNETES_SERVICE_ACCOUNT_TOKEN_FILE
+          value: "/var/run/secrets/kubernetes.io/serviceaccount/token"
+        volumeMounts:
+        - name: ssl-certs
+          mountPath: /etc/ssl/certs
+          readOnly: true
+        - name: service-account-token
+          mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+          readOnly: true
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+        livenessProbe:
+          httpGet:
+            path: /actuator/health/liveness
+            port: 8082
+            scheme: HTTPS
+          initialDelaySeconds: 60
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 3
+        readinessProbe:
+          httpGet:
+            path: /actuator/health/readiness
+            port: 8082
+            scheme: HTTPS
+          initialDelaySeconds: 30
+          periodSeconds: 5
+          timeoutSeconds: 3
+          failureThreshold: 3
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 1000
+          allowPrivilegeEscalation: false
+          capabilities:
+            drop:
+            - ALL
+          readOnlyRootFilesystem: true
+      volumes:
+      - name: ssl-certs
+        secret:
+          secretName: ssl-keystore
+      - name: service-account-token
+        projected:
+          sources:
+          - serviceAccountToken:
+              path: token
+              expirationSeconds: 3600
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: solace-service
+  namespace: microservices-demo
+  labels:
+    app: solace-service
+spec:
+  type: ClusterIP
+  ports:
+  - port: 8082
+    targetPort: 8082
+    protocol: TCP
+    name: https
+  selector:
+    app: solace-service
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: solace-service-config
+  namespace: microservices-demo
+data:
+  application.yml: |
+    server:
+      port: 8082
+      ssl:
+        enabled: true
+        key-store: file:/etc/ssl/certs/keystore.p12
+        key-store-password: ${KEYSTORE_PASSWORD}
+        key-store-type: PKCS12
+        key-alias: server
+    spring:
+      application:
+        name: solace-service
+      cloud:
+        kubernetes:
+          enabled: true
+          reload:
+            enabled: true
+        vault:
+          enabled: true
+          uri: ${VAULT_ADDR}
+          authentication: KUBERNETES
+          kubernetes:
+            role: solace-service
+            kubernetes-path: kubernetes
+            service-account-token-file: /var/run/secrets/kubernetes.io/serviceaccount/token
+          kv:
+            enabled: true
+            backend: secret
+            application-name: solace-service
+    solace:
+      java:
+        connectRetries: 3
+        reconnectRetries: 3
+        connectRetriesPerHost: 5
+        reconnectRetryWaitInMillis: 3000
+    management:
+      endpoints:
+        web:
+          exposure:
+            include: health,info,metrics,prometheus
+      endpoint:
+        health:
+          show-details: always
+          probes:
+            enabled: true
+      metrics:
+        export:
+          prometheus:
+            enabled: true
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: solace-service-pdb
+  namespace: microservices-demo
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app: solace-service
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: solace-service-hpa
+  namespace: microservices-demo
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: solace-service
+  minReplicas: 2
+  maxReplicas: 5
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80
